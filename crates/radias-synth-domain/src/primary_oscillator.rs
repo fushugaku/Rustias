@@ -1,7 +1,7 @@
 //! Original primary VA generators, Master BE88..CB8E.
 use crate::{
     Phase, Sample,
-    fixed::{high_product, multiply_q15, saturate},
+    fixed::{high_product, multiply_q15, multiply_q15_regular, saturate, saturate_shifted_q15},
     pitch::PhaseIncrement,
     waveform::WaveformTable,
 };
@@ -28,6 +28,13 @@ fn curve(table: &WaveformTable, phase: i32, shape: i16) -> i64 {
     table.correction_at(coordinate) + phase as i64
 }
 
+/// Half the sum of a Q15 product and a word. Both lie within 32 bits, so the
+/// halved sum always fits and the original saturation never acts.
+#[inline]
+fn blended(second: i32, blend: i16, first: i32) -> i32 {
+    ((multiply_q15(second, blend) + first as i64) >> 1) as i32
+}
+
 impl PrimaryRampOscillator {
     pub fn next_sample(&mut self, table: &WaveformTable, p: PrimaryRampParameters) -> Sample {
         self.phase.retreat(p.increment);
@@ -38,9 +45,7 @@ impl PrimaryRampOscillator {
         let target = high_product(p.offset_target, p.target_gain) as i32;
         let memory = high_product(self.offset, p.memory_gain) as i32;
         self.offset = (saturate(target as i64 + memory as i64) >> 16) as i16;
-        Sample(saturate(
-            (multiply_q15(second, p.blend) + first as i64) >> 1,
-        ))
+        Sample(blended(second, p.blend, first))
     }
 
     /// Original primary pulse, BF1C..BFC2. Width smoothing is the same
@@ -54,9 +59,8 @@ impl PrimaryRampOscillator {
         let target = high_product(p.offset_target, p.target_gain) as i32;
         let memory = high_product(self.offset, p.memory_gain) as i32;
         self.offset = (saturate(target as i64 + memory as i64) >> 16) as i16;
-        Sample(saturate(
-            -((multiply_q15(second, p.blend) + first as i64) >> 1),
-        ))
+        // Only the negated minimum of the halved sum leaves 32 bits.
+        Sample(blended(second, p.blend, first).saturating_neg())
     }
 }
 
@@ -76,8 +80,13 @@ pub struct PrimaryTriangleParameters {
 pub fn triangle_sample(phase: &mut Phase, p: PrimaryTriangleParameters) -> Sample {
     phase.retreat(p.increment);
     let folded = (p.center as i64 * 65536 - ((phase.0 as i32 | 1) as i64).abs()) as i32;
-    let mut output =
-        saturate(multiply_q15(folded, p.gain) + 2 * multiply_q15(folded, p.edge_gain)) as i64;
+    // Only a MIN16 gain can saturate a high product.
+    let products = if p.gain == i16::MIN || p.edge_gain == i16::MIN {
+        multiply_q15(folded, p.gain) + 2 * multiply_q15(folded, p.edge_gain)
+    } else {
+        multiply_q15_regular(folded, p.gain) + 2 * multiply_q15_regular(folded, p.edge_gain)
+    };
+    let mut output = saturate(products) as i64;
     if output - p.upper as i64 * 65536 >= 0 {
         output = p.upper_reflection as i64 * 65536 - output;
     }
@@ -108,7 +117,8 @@ impl PrimarySineOscillator {
     /// Original primary phase-modulated polynomial sine, C018..C0A6.
     pub fn next_sample(&mut self, p: PrimarySineParameters) -> Sample {
         self.phase.retreat(p.increment);
-        self.control_feedback = (saturate(high_product(p.control[0], p.control[1])) >> 16) as i16;
+        // High products lie within 32 bits; their saturation never acts.
+        self.control_feedback = (high_product(p.control[0], p.control[1]) >> 16) as i16;
         let folded = (p.center as i64 * 65536 - ((self.phase.0 as i32 | 1) as i64).abs()) as i32;
         let step = saturate(multiply_q15(folded, p.modulation_gain) + p.increment.0 as i32 as i64);
         self.modulated_phase.0 = self.modulated_phase.0.wrapping_add(step as u32);
@@ -116,8 +126,10 @@ impl PrimarySineOscillator {
             2 * (p.center as i64 * 65536 - ((self.modulated_phase.0 as i32 | 1) as i64).abs()),
         );
         let square = (high_product((centered >> 16) as i16, (centered >> 16) as i16) >> 16) as i16;
-        let first = saturate(multiply_q15(p.polynomial[0], square) + p.polynomial[1] as i64);
-        let second = (multiply_q15(first, square) + p.polynomial[2] as i64) as i32;
+        // A square is a nonnegative gain: no high product saturates.
+        let first =
+            saturate(multiply_q15_regular(p.polynomial[0], square) + p.polynomial[1] as i64);
+        let second = (multiply_q15_regular(first, square) + p.polynomial[2] as i64) as i32;
         Sample(saturate(
             -((multiply_q15(second, (centered >> 16) as i16) + centered as i64) | 1),
         ))
@@ -484,9 +496,11 @@ impl PrimaryOscillator {
         }
         true
     }
+    #[inline]
     pub fn next_sample(&mut self, table: &WaveformTable, p: PrimaryParameters) -> Sample {
         self.next_with_modulator(table, p, Sample(0))
     }
+    #[inline(always)]
     pub fn next_with_modulator(
         &mut self,
         table: &WaveformTable,
@@ -495,6 +509,7 @@ impl PrimaryOscillator {
     ) -> Sample {
         self.next_with_modulator_and_bias(table, p, modulator, 0)
     }
+    #[inline(always)]
     pub fn next_with_modulator_and_bias(
         &mut self,
         table: &WaveformTable,
@@ -515,9 +530,7 @@ impl PrimaryOscillator {
                 let first = curve(table, self.phase.0 as i32, p.shape) as i32;
                 let shifted = self.phase.0.wrapping_add((p.offset as i32 as u32) << 16);
                 let second = saturate(curve(table, shifted as i32, p.shape));
-                Sample(saturate(
-                    (multiply_q15(second, p.blend) + first as i64) >> 1,
-                ))
+                Sample(blended(second, p.blend, first))
             }
             PrimaryParameters::CrossTriangle(p) => {
                 self.phase.retreat(p.carrier.increment);
@@ -545,9 +558,10 @@ impl PrimaryOscillator {
                 );
                 let square =
                     (high_product((centered >> 16) as i16, (centered >> 16) as i16) >> 16) as i16;
-                let first =
-                    saturate(multiply_q15(p.polynomial[0], square) + p.polynomial[1] as i64);
-                let second = (multiply_q15(first, square) + p.polynomial[2] as i64) as i32;
+                let first = saturate(
+                    multiply_q15_regular(p.polynomial[0], square) + p.polynomial[1] as i64,
+                );
+                let second = (multiply_q15_regular(first, square) + p.polynomial[2] as i64) as i32;
                 Sample(saturate(
                     multiply_q15(second, (centered >> 16) as i16) + centered as i64,
                 ))
@@ -564,13 +578,12 @@ impl PrimaryOscillator {
             }
             PrimaryParameters::Vpm(p) => {
                 self.phase.retreat(p.increment);
-                let step = saturate(multiply_q15(p.increment.0 as i32, p.ratio) << 6)
+                let step = saturate_shifted_q15(p.increment.0 as i32, p.ratio, 6)
                     .min((p.limit as i32) << 16);
                 self.modulated_phase.retreat(PhaseIncrement(step as u32));
                 let folded = p.center as i64 - ((self.modulated_phase.0 as i32 | 1) as i64).abs();
-                let modulator = saturate(
-                    multiply_q15(self.modulated_phase.0 as i32, (folded >> 16) as i16) << 2,
-                );
+                let modulator =
+                    saturate_shifted_q15(self.modulated_phase.0 as i32, (folded >> 16) as i16, 2);
                 self.phase.0 = self
                     .phase
                     .0
@@ -578,20 +591,17 @@ impl PrimaryOscillator {
                 let first = curve(table, self.phase.0 as i32, p.shape) as i32;
                 let shifted = self.phase.0.wrapping_add((p.offset as i32 as u32) << 16);
                 let second = saturate(curve(table, shifted as i32, p.shape));
-                Sample(saturate(
-                    (multiply_q15(second, p.blend) + first as i64) >> 1,
-                ))
+                Sample(blended(second, p.blend, first))
             }
             PrimaryParameters::VpmCarrier(p) => {
                 let m = p.modulator;
                 self.phase.retreat(m.increment);
-                let step = saturate(multiply_q15(m.increment.0 as i32, m.ratio) << 6)
+                let step = saturate_shifted_q15(m.increment.0 as i32, m.ratio, 6)
                     .min((m.limit as i32) << 16);
                 self.modulated_phase.retreat(PhaseIncrement(step as u32));
                 let folded = m.center as i64 - ((self.modulated_phase.0 as i32 | 1) as i64).abs();
-                let modulator = saturate(
-                    multiply_q15(self.modulated_phase.0 as i32, (folded >> 16) as i16) << 2,
-                );
+                let modulator =
+                    saturate_shifted_q15(self.modulated_phase.0 as i32, (folded >> 16) as i16, 2);
                 self.phase.0 = self
                     .phase
                     .0
@@ -612,9 +622,11 @@ impl PrimaryOscillator {
                         let square =
                             (high_product((centered >> 16) as i16, (centered >> 16) as i16) >> 16)
                                 as i16;
-                        let first =
-                            saturate(multiply_q15(polynomial[0], square) + polynomial[1] as i64);
-                        let second = (multiply_q15(first, square) + polynomial[2] as i64) as i32;
+                        let first = saturate(
+                            multiply_q15_regular(polynomial[0], square) + polynomial[1] as i64,
+                        );
+                        let second =
+                            (multiply_q15_regular(first, square) + polynomial[2] as i64) as i32;
                         Sample(saturate(
                             multiply_q15(second, (centered >> 16) as i16) + centered as i64,
                         ))

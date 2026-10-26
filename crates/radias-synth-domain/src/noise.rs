@@ -1,7 +1,10 @@
 //! Original phase-driven Noise and recursive Formant generators, Master C0A8/C1A8.
 use crate::{
     Sample,
-    fixed::{high_product, multiply_q15, saturate},
+    fixed::{
+        below_limit, high_product, multiply_q15, multiply_q15_regular, saturate,
+        saturate_shifted_q15,
+    },
 };
 
 /// Per-voice frame22 state; Master A19A..A1B1 also commits the current
@@ -68,8 +71,12 @@ fn folded_quadratic(value: i64, limits: [i32; 2]) -> Sample {
     let bound = if current < 0 { limits[1] } else { limits[0] };
     let offset = current as i64 - bound as i64;
     let stored = saturate(offset);
-    let magnitude = (saturate((offset | 1).abs()) >> 16) as i16;
-    Sample(saturate(signed_gain(stored, magnitude) + bound as i64))
+    // |offset|1| is positive, so only the upper bound saturates, and the high
+    // half is a nonnegative gain whose product cannot saturate.
+    let magnitude = ((offset | 1).abs().min(i32::MAX as i64) >> 16) as i16;
+    Sample(saturate(
+        multiply_q15_regular(stored, magnitude) + bound as i64,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,31 +97,48 @@ pub struct ColoredNoiseParameters {
 }
 impl NoiseFilterState {
     pub fn colored(&mut self, phase: u32, p: ColoredNoiseParameters) -> Sample {
+        // Only a MIN16 phase gain or feedback can saturate a high product that
+        // matters (the shifted curve products saturate either way); every other
+        // parameter set takes the same products without that correction.
+        if p.phase_gain == i16::MIN || p.feedback == i16::MIN {
+            self.colored_with::<true>(phase, p)
+        } else {
+            self.colored_with::<false>(phase, p)
+        }
+    }
+
+    #[inline(always)]
+    fn colored_with<const MINIMUM_GAIN: bool>(
+        &mut self,
+        phase: u32,
+        p: ColoredNoiseParameters,
+    ) -> Sample {
+        let parameter_gain = |sample, gain| {
+            if MINIMUM_GAIN {
+                signed_gain(sample, gain)
+            } else {
+                multiply_q15_regular(sample, gain)
+            }
+        };
         let shifted = phase.wrapping_add((p.phase_offset as i32 as u32) << 16) as i32;
         let phase = phase as i32;
-        let first_curve = saturate(
-            signed_gain(
-                saturate(p.curve_limit as i64 - (phase as i64 | 1).abs()),
-                p.curve_scale,
-            ) << 8,
-        );
-        let second_curve = saturate(
-            signed_gain(
-                saturate(p.curve_limit as i64 - (shifted as i64 | 1).abs()),
-                p.curve_scale,
-            ) << 8,
-        );
+        let first_curve = saturate_shifted_q15(below_limit(p.curve_limit, phase), p.curve_scale, 8);
+        let second_curve =
+            saturate_shifted_q15(below_limit(p.curve_limit, shifted), p.curve_scale, 8);
         let difference = signed_gain(first_curve, (phase as u32 >> 16) as i16)
             - signed_gain(second_curve, (shifted as u32 >> 16) as i16);
-        let excitation = saturate(
-            signed_gain(saturate(difference), p.phase_gain) + ((p.seed_bias as i64) << 16),
-        )
-        .max(0);
-        let gain = (signed_gain(excitation, (excitation as u32 >> 16) as i16) >> 16) as i16;
-        let driven = (difference >> 2) - signed_gain(self.first, p.feedback) - self.second as i64;
-        self.first = saturate(self.first as i64 + signed_gain(saturate(driven), gain));
-        self.second = saturate(self.second as i64 + signed_gain(self.first, gain));
-        folded_quadratic(driven + signed_gain(self.second, p.feedback), p.limits)
+        // saturate(..).max(0) is one clamp to the nonnegative half.
+        let excitation = (parameter_gain(saturate(difference), p.phase_gain)
+            + ((p.seed_bias as i64) << 16))
+            .clamp(0, i32::MAX as i64) as i32;
+        // A nonnegative sample and high half: floor(e*(e>>16)/2^31) is a gain
+        // in 0..=32767, and neither product below can saturate a high half.
+        let gain = (multiply_q15_regular(excitation, (excitation >> 16) as i16) >> 16) as i16;
+        let driven =
+            (difference >> 2) - parameter_gain(self.first, p.feedback) - self.second as i64;
+        self.first = saturate(self.first as i64 + multiply_q15_regular(saturate(driven), gain));
+        self.second = saturate(self.second as i64 + multiply_q15_regular(self.first, gain));
+        folded_quadratic(driven + parameter_gain(self.second, p.feedback), p.limits)
     }
 }
 
@@ -134,23 +158,49 @@ pub struct FormantParameters {
 }
 impl FormantState {
     pub fn sample(&mut self, p: FormantParameters, excitation_bias: i16) -> Sample {
+        let gain = ((p.limits[0] >> 16) as i16).wrapping_sub(p.seed_bias);
+        // Only a MIN16 gain can saturate a high product; every other parameter
+        // set takes the same products without that correction.
+        if [p.feedback, p.frequency, p.seed_bias, gain].contains(&i16::MIN) {
+            self.sample_with::<true>(p, gain, excitation_bias)
+        } else {
+            self.sample_with::<false>(p, gain, excitation_bias)
+        }
+    }
+
+    #[inline(always)]
+    fn sample_with<const MINIMUM_GAIN: bool>(
+        &mut self,
+        p: FormantParameters,
+        gain: i16,
+        excitation_bias: i16,
+    ) -> Sample {
+        let product = |sample, gain| {
+            if MINIMUM_GAIN {
+                signed_gain(sample, gain)
+            } else {
+                multiply_q15_regular(sample, gain)
+            }
+        };
         let counter = self.counter as i64 * 5 * 65536 + excitation_bias as i64 * 256;
         self.counter = (counter >> 16) as i16;
         let driven = high_product(p.input_gain, self.counter)
-            + signed_gain(self.filter.first, p.feedback)
+            + product(self.filter.first, p.feedback)
             - self.filter.second as i64;
         self.filter.first =
-            saturate(self.filter.first as i64 + signed_gain(saturate(driven), p.frequency));
+            saturate(self.filter.first as i64 + product(saturate(driven), p.frequency));
         self.filter.second =
-            saturate(self.filter.second as i64 + signed_gain(self.filter.first, p.frequency));
-        let first = signed_gain(saturate(driven), p.seed_bias);
-        let gain = ((p.limits[0] >> 16) as i16).wrapping_sub(p.seed_bias);
-        let combined = first + signed_gain(self.filter.second, gain);
+            saturate(self.filter.second as i64 + product(self.filter.first, p.frequency));
+        let first = product(saturate(driven), p.seed_bias);
+        let combined = first + product(self.filter.second, gain);
         let stored = saturate(combined);
         // The original low product is signed in its coefficient; the high
         // product is also signed, and the old wide result joins before shifting.
-        let low = (stored as u32 & 65535) as i64 * p.seed_gain as i64 * 2;
-        let shaped = ((combined + low) >> 16) + high_product((stored >> 16) as i16, p.seed_gain);
+        // The high half adds whole multiples of 2^16 there, so one product
+        // carries both. A saturated MIN16*MIN16 high product would be one unit
+        // lower, but then shaped is at least 2^31 - 2^17 and the shift below
+        // saturates to MAX either way.
+        let shaped = (combined + 2 * i64::from(stored) * i64::from(p.seed_gain)) >> 16;
         folded_quadratic(shaped << 3, p.limits)
     }
 }

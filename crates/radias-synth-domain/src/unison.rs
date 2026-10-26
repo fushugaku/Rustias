@@ -1,7 +1,7 @@
 //! Five-phase primary Unison carriers, original Master C584..C977.
 use crate::{
     Phase, Sample,
-    fixed::{multiply_q15, saturate},
+    fixed::{below_limit, multiply_q15, multiply_q15_regular, saturate, saturate_shifted_q15},
     pitch::PhaseIncrement,
 };
 
@@ -44,28 +44,48 @@ impl UnisonOscillator {
         p: UnisonParameters,
         waveform: UnisonWaveform,
     ) -> Sample {
+        // Only a MIN16 level can saturate a high product; every other level
+        // takes the same five products without that correction.
+        if p.level == i16::MIN {
+            self.next_with_level::<true>(p, waveform)
+        } else {
+            self.next_with_level::<false>(p, waveform)
+        }
+    }
+
+    #[inline(always)]
+    fn next_with_level<const MINIMUM_LEVEL: bool>(
+        &mut self,
+        p: UnisonParameters,
+        waveform: UnisonWaveform,
+    ) -> Sample {
         let mut sum = 0i64;
         for (phase, increment) in self.phases.iter_mut().zip(p.increments) {
             phase.retreat(increment);
             let value = phase.0 as i32;
             let shaped = match waveform {
                 UnisonWaveform::Saw => {
-                    let correction = saturate(multiply_q15(value, p.correction_gain) << 8);
+                    let correction = saturate_shifted_q15(value, p.correction_gain, 8);
                     (value as i64 - correction as i64) as i32
                 }
                 UnisonWaveform::Pulse { bandwidth } => {
                     let folded = (0x4000_0000i64 - i64::from(value | 1).abs()) as i32;
-                    saturate(multiply_q15(folded, bandwidth) << 8)
+                    saturate_shifted_q15(folded, bandwidth, 8)
                 }
                 UnisonWaveform::Triangle => saturate(0x4000_0000i64 - i64::from(value | 1).abs()),
                 UnisonWaveform::Sine { normalization } => {
-                    let folded = saturate(i64::from(normalization) - i64::from(value | 1).abs());
+                    let folded = below_limit(normalization, value);
                     // The original carrier deliberately uses only the phase's
-                    // high word here, unlike a full Q31 multiply.
-                    saturate(multiply_q15(folded, (value >> 16) as i16))
+                    // high word here, unlike a full Q31 multiply. Q15 products
+                    // lie within 32 bits, so their saturation never acts.
+                    multiply_q15(folded, (value >> 16) as i16) as i32
                 }
             };
-            sum += multiply_q15(shaped, p.level);
+            sum += if MINIMUM_LEVEL {
+                multiply_q15(shaped, p.level)
+            } else {
+                multiply_q15_regular(shaped, p.level)
+            };
         }
         Sample(saturate(
             if matches!(
